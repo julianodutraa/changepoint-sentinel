@@ -15,8 +15,8 @@ Two calibration protocols are reported:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import numpy as np
 
@@ -125,7 +125,7 @@ def detection_report(change_prepared: list[Prepared], method: str, thr: float) -
         delays, fa = match(a, p.series.changepoints)
         total_fa += fa
         total_points += len(p.z) - WARMUP
-        for d, kind, size in zip(delays, p.series.kinds, p.series.sizes):
+        for d, kind, size in zip(delays, p.series.kinds, p.series.sizes, strict=True):
             rows.append((kind, abs(size), d))
 
     def summarise(sel: Callable[[tuple], bool]) -> dict:

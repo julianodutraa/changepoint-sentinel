@@ -26,20 +26,54 @@ All numbers are measured, reproducible in about 80 seconds on a laptop with NumP
 sentinel/generate.py   synthetic AR(1) telemetry with Student-t noise and known regime changes
 sentinel/detectors.py  BOCPD (i.i.d. and AR(1) regime models), rolling z score, CUSUM, long run variance correction
 sentinel/evaluate.py   fixed budget calibration, greedy changepoint matching, detection report
+sentinel/ingest.py     reads a real metric (CSV, JSON, JSONL or one value per line) and validates it
+sentinel/regime.py     the AR(1) fits and alarm cards shared by the demo and the CLI
 sentinel/demo.py       alarm cards on one series: when, regime start estimate, regime before and after
+sentinel/cli.py        the sentinel command: detect on your own metric, demo on the synthetic one
 eval/run_eval.py       reproduces every number in this README into eval/results.json
-tests/                 19 tests, including two that assert the README claims against results.json
+tests/                 90 tests, including two that assert the README claims against results.json,
+                       one that pins the demo output and one that pins the generated seeds
 ```
 
 ## Quick start
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
-python -m pytest -q                 # 19 tests, under a second
+pip install -e ".[dev]"             # or: pip install -r requirements.txt for just the runtime
+python -m pytest -q                 # 90 tests, about three seconds
 python eval/run_eval.py             # full benchmark, about 80 s, writes eval/results.json
-python -m sentinel.demo             # alarm cards for one autocorrelated series
+sentinel demo                       # alarm cards for one autocorrelated series
+sentinel detect latency.csv --column p95_ms   # the same detector on your own metric
 ```
+
+## Using it on your own metric
+
+The benchmark runs on synthetic series; `sentinel detect` runs the same detectors on a series you exported. It accepts a CSV (header or not, any delimiter), a JSON array, a JSON array of records, JSON Lines, or one value per line:
+
+```bash
+sentinel detect latency.csv --column p95_ms            # text alarm cards
+sentinel detect latency.csv --column p95_ms --json     # machine readable report
+cat lag.txt | sentinel detect - --method cusum-lrv     # one value per line on stdin
+sentinel detect queue_depth.json --method zscore --threshold 3 --fail-on-alarm
+```
+
+Text output lists every alarm with the regime the model dates it to and the AR(1) fit either side:
+
+```
+latency.csv field=p95_ms points=1500 warmup=300 method=bocpd-ar threshold=0.9
+ALARM t=980  P(run<=60)=0.918  regime start t~970
+    before: level -0.34  phi 0.84  noise 1.94
+    after : level +3.04  phi 0.68  noise 1.69
+```
+
+`--json` adds the method, the threshold, the warmup and a SHA-256 of the values, so a report can be tied back to the exact data it was produced from. Exit codes are 0 for a clean run (with or without alarms), 1 with `--fail-on-alarm` when something fired, and 2 for unusable input or options, so the command drops into cron as it is.
+
+Four things to know before pointing it at production:
+
+- **The warmup must be changepoint free.** Standardisation uses the median and MAD of the first 300 points (`--warmup`), the same window the thresholds were calibrated on. If those points already contain an incident, every later value is measured against a broken baseline.
+- **The default thresholds are the naive ones.** They are tuned once on i.i.d. data, which is the point of the benchmark: on autocorrelated metrics the z score, plain CUSUM and i.i.d. BOCPD methods will fire well above one alarm per 1000 points. Use `cusum-lrv` or `bocpd-ar`, or pass `--threshold` from your own clean history.
+- **Non-finite values are rejected, not dropped.** A NaN does not make a detector fail loudly: BOCPD returns NaN scores for the rest of the series and CUSUM with a NaN baseline never alarms again, and both read as "no incidents". The loader refuses the file and names the rows.
+- **The run length window is 60 points.** `P(run<=60)` is what the thresholds mean; if your metric changes on a slower timescale, that window is the knob (it is a detector argument, not yet a flag).
 
 ## Technical deep dive
 
