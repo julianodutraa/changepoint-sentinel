@@ -29,11 +29,54 @@ import numpy as np
 _LOG_PI = math.log(math.pi)
 
 
+def _as_finite(y, name: str = "y", min_len: int = 1) -> np.ndarray:
+    """Validate a series once, at the front door.
+
+    A detector fed a NaN does not complain, it stops reporting: BOCPD carries
+    the value through its run length posterior and returns NaN scores for the
+    rest of the series, and CUSUM with a NaN in its baseline scales every point
+    by NaN so no threshold is ever crossed. Both surface as "no incidents", so
+    the input is rejected here instead, naming the index that has to be fixed.
+    """
+    arr = np.asarray(y, dtype=float)
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be one dimensional, got shape {arr.shape}")
+    if arr.size < min_len:
+        raise ValueError(f"{name} needs at least {min_len} value(s), got {arr.size}")
+    bad = np.flatnonzero(~np.isfinite(arr))
+    if bad.size:
+        raise ValueError(
+            f"{name} has {bad.size} non-finite value(s), first at index {int(bad[0])}; "
+            "fill or drop them before scoring"
+        )
+    return arr
+
+
 def robust_standardise(y: np.ndarray, warmup: int) -> np.ndarray:
+    """Standardise with the median and MAD of the first ``warmup`` points.
+
+    ``warmup`` must be at least one point and at most the length of the series.
+    A quantised metric (integer seconds, a rounded percentage) can have a
+    median absolute deviation of exactly zero over the warmup even though it
+    moves later, in which case the standard deviation of the same window is
+    used; a window that is genuinely constant is rejected rather than scaled by
+    a floor value, since every later point would then be an arbitrarily large
+    number of sigmas.
+    """
+    y = _as_finite(y)
+    if not 1 <= warmup <= len(y):
+        raise ValueError(f"warmup must be between 1 and {len(y)} points, got {warmup}")
     ref = y[:warmup]
     med = float(np.median(ref))
     mad = float(np.median(np.abs(ref - med))) * 1.4826
-    return (y - med) / max(mad, 1e-9)
+    if mad <= 0.0:
+        mad = float(np.std(ref))
+    if not mad > 0.0:
+        raise ValueError(
+            f"the first {warmup} points are constant, so there is no scale to standardise with; "
+            "start the warmup where the metric actually varies, or pass a different warmup"
+        )
+    return (y - med) / mad
 
 
 def _lgamma_diff_table(a0: float, n_max: int) -> np.ndarray:
@@ -80,6 +123,21 @@ def _logsumexp(v: np.ndarray) -> float:
     return m + math.log(float(np.sum(np.exp(v - m))))
 
 
+def _check_bocpd_options(hazard: float, window: int, r_max: int) -> None:
+    """Reject BOCPD settings that would otherwise fail far from the call site.
+
+    A hazard of exactly 1 makes ``log1p(-hazard)`` a math domain error, and a
+    run length window wider than the truncation silently reports a probability
+    that always sums the whole posterior.
+    """
+    if not 0.0 < hazard < 1.0:
+        raise ValueError(f"hazard must be inside (0, 1), got {hazard}")
+    if r_max < 1:
+        raise ValueError(f"r_max must be at least 1, got {r_max}")
+    if not 0 <= window <= r_max:
+        raise ValueError(f"window must be between 0 and r_max={r_max}, got {window}")
+
+
 def bocpd_iid_score(
     y: np.ndarray,
     hazard: float = 1.0 / 250.0,
@@ -92,6 +150,8 @@ def bocpd_iid_score(
     max_df: float | None = 5.0,
 ) -> np.ndarray:
     """BOCPD with a Normal-Gamma (i.i.d. Gaussian, unknown mean and variance) model."""
+    y = _as_finite(y)
+    _check_bocpd_options(hazard, window, r_max)
     T = len(y)
     lg = _lgamma_diff_table(alpha0, r_max + 1)
     log_h, log_1mh = math.log(hazard), math.log1p(-hazard)
@@ -153,6 +213,8 @@ def bocpd_ar_score(
     the Student-t predictive are closed form and fully vectorised over run
     lengths.
     """
+    y = _as_finite(y)
+    _check_bocpd_options(hazard, window, r_max)
     T = len(y)
     lg = _lgamma_diff_table(a0, r_max + 1)
     log_h, log_1mh = math.log(hazard), math.log1p(-hazard)
@@ -230,7 +292,16 @@ def zscore_score(y: np.ndarray, window: int = 60, persist: int = 3) -> np.ndarra
     z_t compares y_t with the mean and standard deviation of the previous
     ``window`` points. The score is min(|z|) over the last ``persist``
     points, so an alarm needs ``persist`` consecutive excursions.
+
+    ``window`` must be at least 2 points: with a window of 0 or 1 the trailing
+    mean is the point itself (or the mean of an empty window), so the variance
+    is zero and every value looks like a huge excursion.
     """
+    y = _as_finite(y)
+    if window < 2:
+        raise ValueError(f"window must be at least 2 points, got {window}")
+    if persist < 1:
+        raise ValueError(f"persist must be at least 1 point, got {persist}")
     T = len(y)
     z = np.zeros(T)
     c = np.concatenate(([0.0], np.cumsum(y)))
@@ -248,7 +319,27 @@ def zscore_score(y: np.ndarray, window: int = 60, persist: int = 3) -> np.ndarra
 
 
 def alarms_from_score(score: np.ndarray, threshold: float, start: int, refractory: int = 100) -> list[int]:
-    """Turn a score stream into alarm times with a refractory period."""
+    """Turn a score stream into alarm times with a refractory period.
+
+    The threshold and the scores are checked for non-finite values: ``NaN >
+    threshold`` is False, so a NaN score would quietly read as "no alarm" for
+    every point it touched.
+    """
+    score = np.asarray(score, dtype=float)
+    if score.ndim != 1:
+        raise ValueError(f"score must be one dimensional, got shape {score.shape}")
+    if not np.isfinite(threshold):
+        raise ValueError(f"threshold must be finite, got {threshold}")
+    if not 0 <= start <= len(score):
+        raise ValueError(f"start must be between 0 and {len(score)}, got {start}")
+    if refractory < 0:
+        raise ValueError(f"refractory must not be negative, got {refractory}")
+    bad = np.flatnonzero(~np.isfinite(score[start:]))
+    if bad.size:
+        raise ValueError(
+            f"score has {bad.size} non-finite value(s) at or after start={start}, "
+            f"first at index {int(bad[0]) + start}"
+        )
     idx = np.flatnonzero(score[start:] > threshold) + start
     out: list[int] = []
     nxt = -1
@@ -296,10 +387,25 @@ def cusum_alarms(
     long run standard deviation (see ``long_run_sd_factor``), estimated from
     the same baseline window. Nothing else changes.
     """
+    y = _as_finite(y)
+    if not np.isfinite(h) or h <= 0.0:
+        raise ValueError(f"h must be a positive finite threshold, got {h}")
+    if k < 0.0:
+        raise ValueError(f"k must not be negative, got {k}")
+    if not 2 <= start < len(y):
+        raise ValueError(f"start must be between 2 and {len(y) - 1} points, got {start}")
+    if refractory < 0:
+        raise ValueError(f"refractory must not be negative, got {refractory}")
     T = len(y)
 
     def scale(seg: np.ndarray) -> float:
-        sd = float(np.std(seg)) or 1.0
+        # A zero scale means the window is flat; a NaN scale (which used to
+        # survive `float(...) or 1.0`, because NaN is truthy) would make every
+        # z a NaN, so no threshold is ever crossed and the detector silently
+        # reports no incidents for the rest of the series.
+        sd = float(np.std(seg))
+        if not np.isfinite(sd) or sd <= 0.0:
+            return 1.0
         return sd * long_run_sd_factor(seg) if autocorr_correction else sd
 
     mu = float(np.mean(y[:start]))
